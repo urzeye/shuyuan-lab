@@ -84,7 +84,7 @@ function xxteaEncrypt(v: Uint32Array, k: Uint32Array): void {
 const KEY = toU32(KEY_BYTES);
 
 /**
- * Decrypt XBS binary → UTF-8 JSON string
+ * Decrypt XBS binary -> UTF-8 JSON string
  */
 export function xbs2json(buffer: ArrayBuffer): string {
   const enc = new Uint8Array(buffer);
@@ -100,7 +100,8 @@ export function xbs2json(buffer: ArrayBuffer): string {
 
   const n = totalLen - 4;
   const m =
-    dec[n] | (dec[n + 1] << 8) | (dec[n + 2] << 16) | (dec[n + 3] << 24);
+    (dec[n] | (dec[n + 1] << 8) | (dec[n + 2] << 16) | (dec[n + 3] << 24)) >>>
+    0;
 
   if (m < n - 3 || m > n) {
     throw new Error(
@@ -108,16 +109,26 @@ export function xbs2json(buffer: ArrayBuffer): string {
     );
   }
 
-  return new TextDecoder("utf-8").decode(dec.slice(0, m));
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(dec.slice(0, m));
+  } catch {
+    throw new Error("解密结果不是有效的 UTF-8 文本，请确认是否为正确的 XBS 文件");
+  }
 }
 
 /**
- * Encrypt UTF-8 JSON string → XBS binary Uint8Array
+ * Encrypt UTF-8 JSON string -> XBS binary Uint8Array
  */
 export function json2xbs(jsonStr: string): Uint8Array {
+  if (!jsonStr) {
+    throw new Error("JSON 内容为空，无法加密为 XBS");
+  }
   const jsonBytes = new TextEncoder().encode(jsonStr);
   const bufLen = jsonBytes.length;
-  const n4 = Math.ceil(bufLen / 4);
+  if (bufLen === 0) {
+    throw new Error("JSON 内容为空，无法加密为 XBS");
+  }
+  const n4 = Math.max(1, Math.ceil(bufLen / 4));
   const padded = new Uint8Array(n4 * 4 + 4);
   padded.set(jsonBytes);
   // append original length as uint32 LE

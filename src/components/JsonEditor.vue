@@ -21,7 +21,7 @@ import {
   keymap,
   type ViewUpdate,
 } from "@codemirror/view";
-import { EditorState } from "@codemirror/state";
+import { Compartment, EditorState, type Extension } from "@codemirror/state";
 import { json } from "@codemirror/lang-json";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { searchKeymap, highlightSelectionMatches } from "@codemirror/search";
@@ -38,12 +38,94 @@ import {
   closeBracketsKeymap,
   completionKeymap,
 } from "@codemirror/autocomplete";
+import { oneDark } from "@codemirror/theme-one-dark";
+import { useSettingsStore } from "@/stores/settings";
 
-const props = defineProps<{ modelValue: string; readonly?: boolean }>();
+const props = defineProps<{
+  modelValue: string;
+  readonly?: boolean;
+  fontSize?: number;
+  wordWrap?: boolean;
+}>();
 const emit = defineEmits<{ "update:modelValue": [v: string] }>();
 
+const settings = useSettingsStore();
 const editorEl = ref<HTMLDivElement>();
 let view: EditorView | null = null;
+
+const themeCompartment = new Compartment();
+const fontCompartment = new Compartment();
+const wrapCompartment = new Compartment();
+const readOnlyCompartment = new Compartment();
+
+function buildThemeExtension(isDark: boolean): Extension {
+  if (isDark) {
+    return [
+      oneDark,
+      EditorView.theme(
+        {
+          "&": {
+            backgroundColor: "var(--surface)",
+            color: "var(--text)",
+          },
+          ".cm-gutters": {
+            backgroundColor: "var(--surface2)",
+            borderRight: "1px solid var(--border)",
+            color: "var(--text3)",
+          },
+          ".cm-activeLineGutter, .cm-activeLine": {
+            backgroundColor: "rgba(255, 255, 255, 0.04)",
+          },
+          ".cm-cursor, .cm-dropCursor": {
+            borderLeftColor: "var(--text)",
+          },
+        },
+        { dark: true },
+      ),
+    ];
+  }
+  return [
+    syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
+    EditorView.theme({
+      "&": {
+        backgroundColor: "var(--surface)",
+        color: "var(--text)",
+      },
+      ".cm-gutters": {
+        backgroundColor: "var(--surface2)",
+        borderRight: "1px solid var(--border)",
+        color: "var(--text3)",
+      },
+      ".cm-activeLineGutter, .cm-activeLine": {
+        backgroundColor: "var(--accent-light)",
+      },
+      ".cm-cursor, .cm-dropCursor": {
+        borderLeftColor: "var(--text)",
+      },
+    }),
+  ];
+}
+
+function buildFontExtension(size: number): Extension {
+  return EditorView.theme({
+    "&": { height: "100%", fontSize: `${size}px` },
+    ".cm-scroller": {
+      overflow: "auto",
+      fontFamily:
+        "'JetBrains Mono', 'Fira Code', 'SF Mono', ui-monospace, monospace",
+      lineHeight: "1.6",
+    },
+    ".cm-content": { padding: "12px 0" },
+  });
+}
+
+function currentFontSize(): number {
+  return props.fontSize ?? settings.editor.fontSize;
+}
+
+function currentWordWrap(): boolean {
+  return props.wordWrap ?? settings.editor.wordWrap;
+}
 
 onMounted(() => {
   view = new EditorView({
@@ -64,7 +146,6 @@ onMounted(() => {
         bracketMatching(),
         closeBrackets(),
         autocompletion(),
-        syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
         keymap.of([
           ...defaultKeymap,
           ...historyKeymap,
@@ -78,22 +159,24 @@ onMounted(() => {
             emit("update:modelValue", update.state.doc.toString());
           }
         }),
-        EditorView.theme({
-          "&": { height: "100%", fontSize: "13px" },
-          ".cm-scroller": {
-            overflow: "auto",
-            fontFamily: "'JetBrains Mono','Fira Code','SF Mono',monospace",
-          },
-          ".cm-content": { padding: "12px 0" },
-        }),
-        ...(props.readonly ? [EditorState.readOnly.of(true)] : []),
+        themeCompartment.of(
+          buildThemeExtension(settings.resolvedTheme === "dark"),
+        ),
+        fontCompartment.of(buildFontExtension(currentFontSize())),
+        wrapCompartment.of(currentWordWrap() ? EditorView.lineWrapping : []),
+        readOnlyCompartment.of(
+          props.readonly ? EditorState.readOnly.of(true) : [],
+        ),
       ],
     }),
     parent: editorEl.value!,
   });
 });
 
-onBeforeUnmount(() => view?.destroy());
+onBeforeUnmount(() => {
+  view?.destroy();
+  view = null;
+});
 
 watch(
   () => props.modelValue,
@@ -102,6 +185,52 @@ watch(
     const current = view.state.doc.toString();
     if (current === val) return;
     view.dispatch({ changes: { from: 0, to: current.length, insert: val } });
+  },
+);
+
+watch(
+  () => settings.resolvedTheme,
+  (theme) => {
+    if (!view) return;
+    view.dispatch({
+      effects: themeCompartment.reconfigure(
+        buildThemeExtension(theme === "dark"),
+      ),
+    });
+  },
+);
+
+watch(
+  () => currentFontSize(),
+  (size) => {
+    if (!view) return;
+    view.dispatch({
+      effects: fontCompartment.reconfigure(buildFontExtension(size)),
+    });
+  },
+);
+
+watch(
+  () => currentWordWrap(),
+  (wrap) => {
+    if (!view) return;
+    view.dispatch({
+      effects: wrapCompartment.reconfigure(
+        wrap ? EditorView.lineWrapping : [],
+      ),
+    });
+  },
+);
+
+watch(
+  () => props.readonly,
+  (ro) => {
+    if (!view) return;
+    view.dispatch({
+      effects: readOnlyCompartment.reconfigure(
+        ro ? EditorState.readOnly.of(true) : [],
+      ),
+    });
   },
 );
 </script>
@@ -120,17 +249,10 @@ watch(
   display: flex;
   flex-direction: column;
 }
-/* override codemirror bg to match theme */
 :deep(.cm-editor) {
   height: 100%;
-  background: var(--surface) !important;
 }
-:deep(.cm-gutters) {
-  background: var(--surface2) !important;
-  border-right: 1px solid var(--border) !important;
-}
-:deep(.cm-activeLineGutter),
-:deep(.cm-activeLine) {
-  background: var(--accent-light) !important;
+:deep(.cm-editor.cm-focused) {
+  outline: none;
 }
 </style>

@@ -5,11 +5,18 @@ export function formatBytes(n: number): string {
 }
 
 export function downloadBlob(
-  data: ArrayBuffer | string,
+  data: ArrayBuffer | Uint8Array | string,
   filename: string,
   mime: string,
 ): void {
-  const blob = new Blob([data], { type: mime });
+  const part: BlobPart =
+    data instanceof Uint8Array
+      ? (data.buffer.slice(
+          data.byteOffset,
+          data.byteOffset + data.byteLength,
+        ) as ArrayBuffer)
+      : data;
+  const blob = new Blob([part], { type: mime });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -22,7 +29,37 @@ export function downloadBlob(
   }, 1000);
 }
 
-export function stripExt(filename: string, ext: string): string {
-  const re = new RegExp(`\\.${ext}$`, "i");
-  return filename.replace(re, "");
+export async function copyText(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fallback below
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+export function isValidHttpUrl(value: string): boolean {
+  try {
+    const u = new URL(value.trim());
+    return (u.protocol === "http:" || u.protocol === "https:") && Boolean(u.hostname);
+  } catch {
+    return false;
+  }
 }
