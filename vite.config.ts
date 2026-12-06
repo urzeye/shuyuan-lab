@@ -33,6 +33,11 @@ export default defineConfig(({ command }) => {
   const devHost = process.env.DEV_HOST?.trim() || "127.0.0.1";
 
   return {
+    // Isolate Vite's env loader/watcher from the project root `.env` (which is
+    // managed at runtime by the local Express config API and read once above).
+    // Vite 5 falls back to `root` when `envDir` is falsy, so point to an
+    // ignored non-public path instead of `false`.
+    envDir: path.resolve(rootDir, "node_modules/.vite-env"),
     plugins: [vue()],
     base: command === "serve" ? "/" : process.env.VITE_BASE || "/shuyuan-lab/",
     resolve: {
@@ -41,6 +46,11 @@ export default defineConfig(({ command }) => {
     server: {
       host: devHost,
       port: webPort,
+      watch: {
+        // Ignore root `.env` and atomic temp files (`.env.tmp.<pid>`) so saving
+        // settings never triggers Vite server restarts or full page reloads.
+        ignored: ["**/.env", "**/.env.*"],
+      },
       proxy: {
         "/api": {
           target: `http://127.0.0.1:${agentPort}`,

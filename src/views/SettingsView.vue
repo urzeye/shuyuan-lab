@@ -1255,7 +1255,7 @@ onMounted(() => {
 .synced-indicator code,
 .key-state code {
   font-family: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
-  font-size: 0.92em;
+  font-size: max(11px, 0.92em);
   background: var(--surface2);
   border: 1px solid var(--border);
   border-radius: 4px;
@@ -1766,7 +1766,7 @@ onMounted(() => {
   color: var(--text);
 }
 .mode-badge {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   padding: 1px 6px;
   border-radius: 999px;
