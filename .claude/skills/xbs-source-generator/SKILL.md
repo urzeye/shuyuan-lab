@@ -24,11 +24,13 @@ Generate rules from runtime evidence, not from guessed site conventions.
    Verify at minimum `searchBook.list`, `searchBook.detailUrl`, `chapterList.list`, `chapterList.url`, and `chapterContent.content`. Verify detail fields that are emitted. For fields relative to a list item, set `contextXpath` to the list selector so the child XPath is evaluated per list node; a document-wide count proves nothing for child fields.
    - `||`, `||@js:`, `|@js:`, and `|@replace:` are XBS rule syntax, not XPath. Never pass them to the inspector. Inspect each `||` alternative's plain XPath as a separate check.
    - A check whose role was not captured returns `count: 0` with an `error`; treat it as missing evidence, not as a wrong selector. A `count: 0` on a truncated snapshot (see the page's `snapshot_truncated`) may also be a truncation artifact.
-7. Write the `source_json` as a standalone JSON file next to `evidence.json`, named `{sourceName}.json` (replace characters `\ / : * ? " < > |` with empty string). Then convert it to XBS:
+7. **Standalone CLI conversation mode only** (skip this step in Web Agent server mode, where the read-only agent returns structured output and the server persists `source.json` and encodes `source.xbs` automatically): write `source_json` next to `evidence.json` as `{sourceName}.json` (strip `\ / : * ? " < > |`) and convert it to XBS:
 
    ```bash
    node .claude/skills/xbs-source-generator/scripts/xbs-encode.mjs <taskDir>/<sourceName>.json <taskDir>/<sourceName>.xbs
    ```
+
+   If exporting outside `.runtime/` in standalone CLI mode, pass `--allow-external`.
 
 8. Return the requested structured output. Put only one JSON object in `source_json`. Include concrete evidence URLs, selector check results, and unresolved limitations.
 

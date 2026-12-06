@@ -1,149 +1,72 @@
-import { defineConfig } from "vite";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import dotenv from "dotenv";
 import vue from "@vitejs/plugin-vue";
-import { resolve } from "path";
-import https from "node:https";
-import http from "node:http";
-import type { IncomingMessage, ServerResponse } from "node:http";
+import { defineConfig } from "vite";
 
-function fetchPageMiddleware(
-  req: IncomingMessage,
-  res: ServerResponse,
-  next: () => void,
-) {
-  if (!req.url?.startsWith("/api/fetch-page")) return next();
-
-  res.setHeader("Content-Type", "application/json; charset=utf-8");
-  res.setHeader("Access-Control-Allow-Origin", "*");
-
-  const qs = req.url.includes("?")
-    ? req.url.slice(req.url.indexOf("?") + 1)
-    : "";
-  const rawUrl = new URLSearchParams(qs).get("url");
-
-  if (!rawUrl) {
-    res.statusCode = 400;
-    res.end(JSON.stringify({ error: "missing url" }));
-    return;
-  }
-
-  let targetUrl: string;
+function readDotenvMap(rootDir: string): Record<string, string> {
+  const envPath = path.join(rootDir, ".env");
+  if (!existsSync(envPath)) return {};
   try {
-    new URL(rawUrl);
-    targetUrl = rawUrl;
+    return dotenv.parse(readFileSync(envPath, "utf8"));
   } catch {
-    res.statusCode = 400;
-    res.end(JSON.stringify({ error: "invalid url" }));
-    return;
+    return {};
   }
-
-  const mod = targetUrl.startsWith("https") ? https : http;
-  const request = mod.get(
-    targetUrl,
-    {
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        Accept:
-          "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-      },
-      timeout: 15000,
-    },
-    (proxyRes) => {
-      // Follow redirects by re-fetching the location
-      if (
-        proxyRes.statusCode &&
-        proxyRes.statusCode >= 300 &&
-        proxyRes.statusCode < 400 &&
-        proxyRes.headers.location
-      ) {
-        res.end(
-          JSON.stringify({
-            error: "redirect",
-            location: proxyRes.headers.location,
-          }),
-        );
-        return;
-      }
-      const chunks: Buffer[] = [];
-      proxyRes.on("data", (chunk: Buffer) => chunks.push(chunk));
-      proxyRes.on("end", () => {
-        const body = Buffer.concat(chunks);
-        const ct = proxyRes.headers["content-type"] || "";
-        let html: string;
-        if (
-          ct.includes("gbk") ||
-          ct.includes("gb2312") ||
-          ct.includes("gb18030")
-        ) {
-          try {
-            html = new TextDecoder("gbk").decode(body);
-          } catch {
-            html = body.toString("latin1");
-          }
-        } else {
-          html = body.toString("utf-8");
-          const metaCharset = html
-            .match(/charset[=:]["']?\s*([\w-]+)/i)?.[1]
-            ?.toLowerCase();
-          if (
-            metaCharset &&
-            (metaCharset.includes("gbk") ||
-              metaCharset.includes("gb2312") ||
-              metaCharset.includes("gb18030"))
-          ) {
-            try {
-              html = new TextDecoder("gbk").decode(body);
-            } catch {
-              // keep utf-8
-            }
-          }
-        }
-        if (html.length > 80000)
-          html = html.slice(0, 80000) + "\n<!-- truncated -->";
-        res.end(
-          JSON.stringify({ html, status: proxyRes.statusCode, url: targetUrl }),
-        );
-      });
-    },
-  );
-  request.on("error", (err: Error) => {
-    res.statusCode = 502;
-    res.end(JSON.stringify({ error: err.message }));
-  });
-  request.on("timeout", () => {
-    request.destroy();
-    res.statusCode = 504;
-    res.end(JSON.stringify({ error: "timeout" }));
-  });
 }
 
-const isProd = process.env.NODE_ENV === "production";
+function resolvePort(
+  key: "AGENT_PORT" | "WEB_PORT",
+  dotenvMap: Record<string, string>,
+  fallback: number,
+): number {
+  const raw = dotenvMap[key]?.trim() || process.env[key]?.trim();
+  if (!raw) return fallback;
+  const num = Number(raw);
+  return Number.isInteger(num) && num >= 1024 && num <= 65535 ? num : fallback;
+}
 
-export default defineConfig({
-  plugins: [
-    vue(),
-    {
-      name: "fetch-page-proxy",
-      configureServer(server) {
-        server.middlewares.use(fetchPageMiddleware);
+export default defineConfig(({ command }) => {
+  const rootDir = __dirname;
+  const dotenvMap = readDotenvMap(rootDir);
+  const agentPort = resolvePort("AGENT_PORT", dotenvMap, 3001);
+  const webPort = resolvePort("WEB_PORT", dotenvMap, 5173);
+  const devHost = process.env.DEV_HOST?.trim() || "127.0.0.1";
+
+  return {
+    plugins: [vue()],
+    base: command === "serve" ? "/" : process.env.VITE_BASE || "/shuyuan-lab/",
+    resolve: {
+      alias: { "@": path.resolve(rootDir, "src") },
+    },
+    server: {
+      host: devHost,
+      port: webPort,
+      proxy: {
+        "/api": {
+          target: `http://127.0.0.1:${agentPort}`,
+          changeOrigin: true,
+        },
       },
     },
-  ],
-  base: isProd ? "/shuyuan-lab/" : "/",
-  resolve: {
-    alias: { "@": resolve(__dirname, "src") },
-  },
-  server: {
-    proxy: {
-      "/api/agent": {
-        target: "http://127.0.0.1:3001",
-        changeOrigin: true,
+    build: {
+      outDir: "dist",
+      emptyOutDir: true,
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (
+              id.includes("node_modules/@codemirror/") ||
+              id.includes("node_modules/@lezer/")
+            ) {
+              return "codemirror";
+            }
+            if (id.includes("node_modules/marked")) {
+              return "markdown";
+            }
+            return undefined;
+          },
+        },
       },
     },
-  },
-  build: {
-    outDir: "dist",
-    emptyOutDir: true,
-  },
+  };
 });

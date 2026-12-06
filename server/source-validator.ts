@@ -1,3 +1,4 @@
+import { getRuntimeConfig } from "./config-store.js";
 import type { AgentStructuredResult } from "./source-schema.js";
 
 const requiredRules = ["searchBook", "bookDetail", "chapterList", "chapterContent"];
@@ -9,33 +10,70 @@ const emptyShells = [
   "relatedWord",
 ];
 
+const STATIC_SENSITIVE_MARKERS = [
+  "cf_clearance",
+  "cf-turnstile-response",
+  "sk-ant-",
+  "anthropic_api_key",
+  ".runtime/browser-profiles",
+];
+
+const GENERIC_SK_KEY_PATTERN = /\bsk-[a-z0-9_-]{16,}\b/i;
+const MACOS_USER_PATH_PATTERN = /\/Users\/[^\s"'\\]+/;
+const WINDOWS_USER_PATH_PATTERN = /[A-Za-z]:\\+Users\\+[^\s"']+/i;
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function hasSensitiveMaterial(value: unknown): boolean {
-  const text = JSON.stringify(value).toLowerCase();
-  return [
-    "cf_clearance",
-    "cf-turnstile-response",
-    "sk-ant-",
-    "anthropic_api_key",
-    ".runtime/browser-profiles",
-  ].some((marker) => text.includes(marker));
+export function hasSensitiveMaterial(
+  value: unknown,
+  runtimeApiKey?: string,
+): boolean {
+  const raw = JSON.stringify(value);
+  if (!raw) return false;
+  const lower = raw.toLowerCase();
+
+  if (STATIC_SENSITIVE_MARKERS.some((marker) => lower.includes(marker))) {
+    return true;
+  }
+
+  const effectiveKey = (runtimeApiKey ?? getRuntimeConfig().apiKey).trim();
+  if (effectiveKey.length >= 6) {
+    if (raw.includes(effectiveKey) || lower.includes(effectiveKey.toLowerCase())) {
+      return true;
+    }
+  }
+
+  if (GENERIC_SK_KEY_PATTERN.test(raw)) return true;
+  if (MACOS_USER_PATH_PATTERN.test(raw)) return true;
+  if (WINDOWS_USER_PATH_PATTERN.test(raw)) return true;
+
+  return false;
+}
+
+export interface ValidateResultOptions {
+  apiKey?: string;
 }
 
 export function normalizeAndValidateResult(
   result: AgentStructuredResult,
   requestedUrl: URL,
+  options: ValidateResultOptions = {},
 ): AgentStructuredResult {
   const source = result.source_json;
   const warnings = [...result.warnings];
 
   if (!isRecord(source)) throw new Error("Agent 未返回书源对象");
-  if (hasSensitiveMaterial(source)) throw new Error("书源结果包含浏览器会话或密钥材料");
+  if (hasSensitiveMaterial(source, options.apiKey)) {
+    throw new Error("书源结果包含浏览器会话、密钥材料或本机绝对路径");
+  }
 
   source.sourceName = String(source.sourceName || requestedUrl.hostname);
-  source.sourceUrl = String(source.sourceUrl || requestedUrl.origin).replace(/\/+$/, "");
+  source.sourceUrl = String(source.sourceUrl || requestedUrl.origin).replace(
+    /\/+$/,
+    "",
+  );
   source.enable = source.enable === false || source.enable === 0 ? 0 : 1;
   source.weight = String(source.weight || "9000");
   source.miniAppVersion = String(source.miniAppVersion || "2.53.2");
@@ -95,24 +133,31 @@ export function normalizeAndValidateResult(
   const chapterContent = source.chapterContent as Record<string, unknown>;
   if ("filter" in chapterContent) {
     delete chapterContent.filter;
-    warnings.push("无效的 chapterContent.filter 已移除，请检查 content 的 |@js: 过滤");
+    warnings.push(
+      "无效的 chapterContent.filter 已移除，请检查 content 的 |@js: 过滤",
+    );
   }
 
   const checkMap = new Map(
     result.evidence.selector_checks.map((check) => [check.rule, check.count]),
   );
-  for (const path of [
+  for (const rulePath of [
     "searchBook.list",
     "searchBook.detailUrl",
     "chapterList.list",
     "chapterList.url",
     "chapterContent.content",
   ]) {
-    if (!checkMap.has(path)) warnings.push(`缺少 ${path} 的离线 XPath 检查记录`);
-    else if ((checkMap.get(path) || 0) < 1) throw new Error(`${path} 的 XPath 检查结果为 0`);
+    if (!checkMap.has(rulePath))
+      warnings.push(`缺少 ${rulePath} 的离线 XPath 检查记录`);
+    else if ((checkMap.get(rulePath) || 0) < 1)
+      throw new Error(`${rulePath} 的 XPath 检查结果为 0`);
   }
 
-  if (!result.evidence.challenge_cleared) {
+  if (
+    result.evidence.challenge_detected &&
+    !result.evidence.challenge_cleared
+  ) {
     throw new Error("Cloudflare 挑战未通过，不能把拦截页当作站点证据");
   }
   result.warnings = [...new Set(warnings)];

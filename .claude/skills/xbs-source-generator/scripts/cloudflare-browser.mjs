@@ -35,7 +35,11 @@ export async function readChallengeState(page) {
     const managedChallenge =
       html.includes("_cf_chl_opt") ||
       html.includes("/cdn-cgi/challenge-platform/") ||
-      Boolean(document.querySelector("#challenge-running, #challenge-stage, .main-content"));
+      Boolean(
+        document.querySelector(
+          "#challenge-running, #challenge-stage, #cf-challenge-running, .cf-turnstile",
+        ),
+      );
     return {
       title,
       interstitial:

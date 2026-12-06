@@ -4,12 +4,16 @@
  * XXTEA 加密 — 将 JSON 书源文件转为 .xbs 二进制文件。
  * 算法与 src/lib/xxtea.ts 完全一致，放在 skill 内保持 skill 自包含。
  *
- * 用法: node xbs-encode.mjs <input.json> [output.xbs]
+ * 用法: node xbs-encode.mjs [--allow-external] <input.json> [output.xbs]
  * 默认输出: 同目录下同名 .xbs
+ * 安全约束: 默认仅允许在项目 .runtime/ 目录内读写；独立 CLI 模式可显式传入 --allow-external，
+ *           但任何情况下均禁止覆盖项目源码目录。
  */
 
+import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const DELTA = 0x9e3779b9;
 
@@ -17,6 +21,74 @@ const KEY_BYTES = new Uint8Array([
   0xe5, 0x87, 0xbc, 0xe8, 0xa4, 0x86, 0xe6, 0xbb, 0xbf, 0xe9, 0x87, 0x91, 0xe6,
   0xba, 0xa1, 0xe5,
 ]);
+
+const PROTECTED_PROJECT_ENTRIES = [
+  "src",
+  "server",
+  "scripts",
+  "public",
+  "assets",
+  ".claude",
+  ".git",
+  ".github",
+  "node_modules",
+  "package.json",
+  "pnpm-lock.yaml",
+  "vite.config.ts",
+  ".env",
+  ".env.example",
+  "index.html",
+  "README.md",
+];
+
+function findProjectRoot(startDir) {
+  let dir = startDir;
+  while (true) {
+    if (existsSync(path.join(dir, "package.json"))) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+function isInsideDir(targetPath, dirPath) {
+  const resolvedTarget = path.resolve(targetPath);
+  const resolvedDir = path.resolve(dirPath);
+  return (
+    resolvedTarget === resolvedDir ||
+    resolvedTarget.startsWith(`${resolvedDir}${path.sep}`)
+  );
+}
+
+function assertSafePaths(inputPath, outputPath, allowExternal) {
+  const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+  const projectRoot = findProjectRoot(scriptDir);
+
+  if (!outputPath.toLowerCase().endsWith(".xbs")) {
+    throw new Error("输出文件必须以 .xbs 结尾");
+  }
+
+  if (projectRoot) {
+    for (const protectedEntry of PROTECTED_PROJECT_ENTRIES) {
+      const protectedPath = path.join(projectRoot, protectedEntry);
+      if (isInsideDir(outputPath, protectedPath)) {
+        throw new Error(`禁止写入受保护的项目路径: ${protectedEntry}`);
+      }
+    }
+
+    if (!allowExternal) {
+      const runtimeDir = path.join(projectRoot, ".runtime");
+      if (
+        !isInsideDir(inputPath, runtimeDir) ||
+        !isInsideDir(outputPath, runtimeDir)
+      ) {
+        throw new Error(
+          "默认仅允许在项目 .runtime/ 目录内读写文件；独立 CLI 使用外部路径请显式传入 --allow-external",
+        );
+      }
+    }
+  }
+}
 
 function toU32(bytes) {
   const arr = new Uint32Array(Math.ceil(bytes.length / 4));
@@ -61,18 +133,45 @@ function encrypt(v, k) {
 const KEY = toU32(KEY_BYTES);
 
 async function main() {
-  const args = process.argv.slice(2);
-  if (args.length < 1) {
-    console.error("用法: node xbs-encode.mjs <input.json> [output.xbs]");
+  const rawArgs = process.argv.slice(2);
+  let allowExternal = false;
+  const positional = [];
+
+  for (const arg of rawArgs) {
+    if (arg === "--allow-external") {
+      allowExternal = true;
+    } else if (arg.startsWith("--")) {
+      throw new Error(`未知参数: ${arg}`);
+    } else {
+      positional.push(arg);
+    }
+  }
+
+  if (positional.length < 1 || positional.length > 2) {
+    console.error("用法: node xbs-encode.mjs [--allow-external] <input.json> [output.xbs]");
     process.exit(1);
   }
 
-  const inputPath = path.resolve(args[0]);
-  const outputPath = args[1]
-    ? path.resolve(args[1])
+  const inputPath = path.resolve(positional[0]);
+  const outputPath = positional[1]
+    ? path.resolve(positional[1])
     : inputPath.replace(/\.json$/i, "") + ".xbs";
 
+  assertSafePaths(inputPath, outputPath, allowExternal);
+
   const jsonStr = await readFile(inputPath, "utf8");
+  let parsed;
+  try {
+    parsed = JSON.parse(jsonStr);
+  } catch (error) {
+    throw new Error(
+      `输入文件不是合法的 JSON: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("输入 JSON 必须是书源对象或书源字典");
+  }
+
   const jsonBytes = new TextEncoder().encode(jsonStr);
   const bufLen = jsonBytes.length;
   const n4 = Math.ceil(bufLen / 4);

@@ -79,24 +79,42 @@ function cleanSnapshot(html, maxLength = 350_000) {
 async function pageInventory(page, origin) {
   return page.evaluate((allowedOrigin) => {
     const textOf = (element) => (element?.textContent || "").replace(/\s+/g, " ").trim();
-    const forms = [...document.forms].map((form) => ({
-      action: new URL(form.action || location.href, location.href).href,
-      method: (form.method || "get").toLowerCase(),
-      inputs: [...form.querySelectorAll("input")].map((input) => ({
-        name: input.name,
-        type: input.type,
-        placeholder: input.placeholder,
-        value: input.type === "hidden" ? input.value : "",
-      })),
-    }));
-    const links = [...document.querySelectorAll("a[href]")]
-      .map((anchor) => ({
+    const forms = [...document.forms].map((form) => {
+      let action = location.href;
+      try {
+        action = new URL(form.getAttribute("action") || location.href, location.href).href;
+      } catch {
+        action = location.href;
+      }
+      return {
+        action,
+        method: (form.method || "get").toLowerCase(),
+        inputs: [...form.querySelectorAll("input")].map((input) => ({
+          name: input.name,
+          type: input.type,
+          placeholder: input.placeholder,
+          value: input.type === "hidden" ? input.value : "",
+        })),
+      };
+    });
+    const links = [];
+    for (const anchor of document.querySelectorAll("a[href]")) {
+      if (links.length >= 1200) break;
+      const rawHref = anchor.getAttribute("href");
+      if (!rawHref) continue;
+      let href;
+      try {
+        href = new URL(rawHref, location.href).href;
+      } catch {
+        continue;
+      }
+      if (!href.startsWith(allowedOrigin)) continue;
+      links.push({
         text: textOf(anchor).slice(0, 160),
-        href: new URL(anchor.getAttribute("href"), location.href).href,
+        href,
         rel: anchor.getAttribute("rel") || "",
-      }))
-      .filter((link) => link.href.startsWith(allowedOrigin))
-      .slice(0, 1200);
+      });
+    }
     const metas = [...document.querySelectorAll("meta[property], meta[name]")]
       .map((meta) => ({
         key: meta.getAttribute("property") || meta.getAttribute("name") || "",
@@ -256,6 +274,10 @@ function canonicalPageUrl(value) {
   return url.href;
 }
 
+function escapeCssAttrValue(value) {
+  return String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
 async function attemptSearch(context, candidate, siteUrl, book, origin, homePage) {
   const page = await context.newPage();
   try {
@@ -264,9 +286,11 @@ async function attemptSearch(context, candidate, siteUrl, book, origin, homePage
       await page.goto(siteUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
       await clearCloudflare(page);
       // HTML 里的 action 通常是相对路径，绝对 URL 匹配几乎必落空；
-      // 按待填 input 的 name 定位表单更本质。
-      const byInput = page.locator("form").filter({ has: page.locator(`[name="${candidate.input}"]`) }).first();
-      const byAction = page.locator(`form[action="${candidate.action}"]`).first();
+      // 按待填 input 的 name 定位表单更本质，同时对 CSS 属性值做转义。
+      const safeInput = escapeCssAttrValue(candidate.input);
+      const safeAction = escapeCssAttrValue(candidate.action);
+      const byInput = page.locator("form").filter({ has: page.locator(`[name="${safeInput}"]`) }).first();
+      const byAction = page.locator(`form[action="${safeAction}"]`).first();
       const scoped = (await byInput.count()) ? byInput : byAction;
       if (!(await scoped.count())) throw new Error("search form was not found after navigation");
       await scoped.evaluate((element, hidden) => {
@@ -281,10 +305,25 @@ async function attemptSearch(context, candidate, siteUrl, book, origin, homePage
           input.value = String(value);
         }
       }, candidate.hidden || {});
-      await scoped.locator(`[name="${candidate.input}"]`).fill(book);
+      const inputLocator = scoped.locator(`[name="${safeInput}"]`).first();
+      await inputLocator.fill(book);
+      const submitLocator = scoped
+        .locator('input[type="submit"], button[type="submit"], button:not([type="button"]):not([type="reset"])')
+        .first();
+      const submitAction = async () => {
+        if ((await submitLocator.count()) > 0) {
+          try {
+            await submitLocator.click({ timeout: 5_000 });
+            return;
+          } catch {
+            // 按钮被遮挡或不可点时回退回车提交
+          }
+        }
+        await inputLocator.press("Enter");
+      };
       [response] = await Promise.all([
         page.waitForNavigation({ waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => null),
-        scoped.locator('[type="submit"], button').first().click(),
+        submitAction(),
       ]);
     } else {
       let target = candidate.url;
@@ -633,28 +672,42 @@ async function collect(args) {
       for (const candidate of detailCandidates.slice(0, 10)) {
         if (!sameSite(candidate.href, effectiveOrigin)) continue;
         const page = await context.newPage();
-        const response = await page.goto(candidate.href, {
-          waitUntil: "domcontentloaded",
-          timeout: 60_000,
-        });
-        await clearCloudflare(page);
-        const status = response?.status?.() ?? null;
-        const title = normalizeBookText(await page.title());
-        const target = normalizeBookText(args.book);
-        if ((status === null || (status >= 200 && status < 400)) && title.includes(target)) {
-          detailLink = candidate;
-          detail = page;
-          detailResponse = response;
-          break;
+        let keepPage = false;
+        try {
+          const response = await page.goto(candidate.href, {
+            waitUntil: "domcontentloaded",
+            timeout: 60_000,
+          });
+          await clearCloudflare(page);
+          const status = response?.status?.() ?? null;
+          const rawTitle = await page.title().catch(() => "");
+          const title = normalizeBookText(rawTitle);
+          const target = normalizeBookText(args.book);
+          if ((status === null || (status >= 200 && status < 400)) && title.includes(target)) {
+            detailLink = candidate;
+            detail = page;
+            detailResponse = response;
+            keepPage = true;
+            break;
+          }
+          evidence.search.rejected_detail_links ||= [];
+          evidence.search.rejected_detail_links.push({
+            href: candidate.href,
+            text: candidate.text,
+            status,
+            title: rawTitle,
+          });
+        } catch (error) {
+          evidence.search.rejected_detail_links ||= [];
+          evidence.search.rejected_detail_links.push({
+            href: candidate.href,
+            text: candidate.text,
+            status: null,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        } finally {
+          if (!keepPage) await page.close().catch(() => {});
         }
-        evidence.search.rejected_detail_links ||= [];
-        evidence.search.rejected_detail_links.push({
-          href: candidate.href,
-          text: candidate.text,
-          status,
-          title: await page.title(),
-        });
-        await page.close();
       }
 
       if (detailLink && detail) {
@@ -768,12 +821,28 @@ async function inspect(args) {
     htmlByRole.set(check.role, await readFile(snapshotPath, "utf8"));
   }
 
-  let browser;
-  try {
-    browser = await chromium.launch({ channel: "chrome", headless: true });
-  } catch {
-    browser = await chromium.launch({ headless: true });
+  const configuredChannel = process.env.XBS_AGENT_BROWSER_CHANNEL?.trim();
+  const launchCandidates = configuredChannel
+    ? [configuredChannel === "chromium" ? null : configuredChannel]
+    : ["chrome", null];
+  let browser = null;
+  const launchFailures = [];
+  for (const channel of launchCandidates) {
+    try {
+      browser = await chromium.launch({
+        headless: true,
+        ...(channel ? { channel } : {}),
+      });
+      break;
+    } catch (error) {
+      launchFailures.push(`${channel || "playwright-chromium"}: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
+  if (!browser) {
+    throw new Error(`browser_launch_failed: ${launchFailures.join(" | ")}`);
+  }
+
+  const pageByRole = new Map();
   try {
     const results = [];
     for (const check of checks) {
@@ -788,33 +857,79 @@ async function inspect(args) {
         });
         continue;
       }
-      const page = await browser.newPage();
       try {
-        await page.setContent(htmlByRole.get(check.role), { waitUntil: "domcontentloaded" });
+        let page = pageByRole.get(check.role);
+        if (!page) {
+          page = await browser.newPage();
+          await page.setContent(htmlByRole.get(check.role), { waitUntil: "domcontentloaded" });
+          pageByRole.set(check.role, page);
+        }
         const result = await page.evaluate(
           ({ xpath, contextXpath }) => {
-            const evaluate = (expression, root) => {
-              const result = document.evaluate(
+            const evaluateNodes = (expression, root) => {
+              const snap = document.evaluate(
                 expression,
                 root,
                 null,
                 XPathResult.ORDERED_NODE_SNAPSHOT_TYPE,
                 null,
               );
-              return Array.from({ length: result.snapshotLength }, (_, index) => result.snapshotItem(index));
+              const list = [];
+              for (let index = 0; index < snap.snapshotLength; index += 1) {
+                const item = snap.snapshotItem(index);
+                if (item) list.push(item);
+              }
+              return list;
             };
-            const roots = contextXpath ? evaluate(contextXpath, document) : [document];
-            const matches = roots.flatMap((root) => evaluate(xpath, root));
-            const samples = matches.slice(0, 8).map((node) => ({
-              node: node.nodeName,
-              value:
-                node.nodeType === Node.ATTRIBUTE_NODE || node.nodeType === Node.TEXT_NODE
-                  ? node.nodeValue?.trim().slice(0, 500)
-                  : node.textContent?.replace(/\s+/g, " ").trim().slice(0, 500),
-              href: node instanceof Element ? node.getAttribute("href") : null,
-              class: node instanceof Element ? node.getAttribute("class") : null,
-              id: node instanceof Element ? node.id || null : null,
-            }));
+            const evaluateAny = (expression, root) => {
+              const evalResult = document.evaluate(
+                expression,
+                root,
+                null,
+                XPathResult.ANY_TYPE,
+                null,
+              );
+              switch (evalResult.resultType) {
+                case XPathResult.STRING_TYPE: {
+                  const text = evalResult.stringValue.replace(/\s+/g, " ").trim();
+                  return text
+                    ? [{ node: "#string", value: text.slice(0, 500), href: null, class: null, id: null }]
+                    : [];
+                }
+                case XPathResult.NUMBER_TYPE: {
+                  const num = evalResult.numberValue;
+                  return Number.isNaN(num)
+                    ? []
+                    : [{ node: "#number", value: String(num), href: null, class: null, id: null }];
+                }
+                case XPathResult.BOOLEAN_TYPE:
+                  return [
+                    {
+                      node: "#boolean",
+                      value: String(evalResult.booleanValue),
+                      href: null,
+                      class: null,
+                      id: null,
+                    },
+                  ];
+                default: {
+                  const nodes = evaluateNodes(expression, root);
+                  return nodes.map((node) => ({
+                    node: node.nodeName,
+                    value:
+                      node.nodeType === Node.ATTRIBUTE_NODE || node.nodeType === Node.TEXT_NODE
+                        ? node.nodeValue?.trim().slice(0, 500) ?? ""
+                        : node.textContent?.replace(/\s+/g, " ").trim().slice(0, 500) ?? "",
+                    href: node instanceof Element ? node.getAttribute("href") : null,
+                    class: node instanceof Element ? node.getAttribute("class") : null,
+                    id: node instanceof Element ? node.id || null : null,
+                  }));
+                }
+              }
+            };
+            const roots = contextXpath ? evaluateNodes(contextXpath, document) : [document];
+            const matches = roots.flatMap((root) => evaluateAny(xpath, root));
+            const samples = matches.slice(0, 8);
             return { root_count: roots.length, count: matches.length, samples };
           },
           { xpath: check.xpath, contextXpath: check.contextXpath || null },
@@ -837,14 +952,15 @@ async function inspect(args) {
           sample: null,
           error: error instanceof Error ? error.message : String(error),
         });
-      } finally {
-        await page.close().catch(() => {});
       }
     }
     // rule/role/xpath/count/sample 字段与服务端 selector_checks schema 对齐，
     // 可直接转录进结构化输出。
     process.stdout.write(`${JSON.stringify({ checks: results }, null, 2)}\n`);
   } finally {
+    for (const page of pageByRole.values()) {
+      await page.close().catch(() => {});
+    }
     await browser.close();
   }
 }
